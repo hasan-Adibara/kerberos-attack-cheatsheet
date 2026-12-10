@@ -77,6 +77,42 @@ Two operational notes close the loop. First, the username oracle: because the KD
 
 One memory that earns its place here: on one engagement the client's SIEM showed a thousand 4769s per hour and no useful alerts, so we added a fake user with a tempting SPN and zero legitimate logons. Two weeks later a single 4769 fired against it and it was the only true-positive alert of the quarter -- nobody has a business reason to roast an account that never logged in. The remediation shortlist I hand clients is unglamorous and mostly missing: AES-only accounts with RC4 disabled via domain policy, pre-auth required everywhere, delegation inventoried and justified per principal, MachineAccountQuota reduced, and full KDC event fields forwarded. None of it is novel. Nearly all of it is absent, which is precisely why the cheatsheet still works year after year.
 
+## The dialectic: the hardened forest, honestly
+
+The strongest version of this defense, stated as Microsoft's own hardening guidance plus what serious estates add: AES-only domain functional level with RC4 disabled by policy, gMSA for every service identity, pre-auth required everywhere with UAC drift monitored, delegation inventoried per principal with RBCD writes ACL'd, MachineAccountQuota at 0, krbtgt rotation on a schedule, and KDC event fields fully forwarded. Stated that way, the roasting and forging classes genuinely die -- I have assessed two forests at that level, and the hashcat modes 13100 and 18200 (AS-REP RC4) returned nothing because there was nothing to return. The bypass evolution that worked against those forests did not attack crypto; it attacked identity paths around it: NTLM still answering (the 4776 channel that outlives every Kerberos hardening), delegation ACLs that survived the inventory because they were written on the resource side, and -- the big one -- credential theft upstream of Kerberos entirely, because a forest with perfect ticket hygiene is still a forest where LSASS holds every key the tickets derive from. The second evolution targets the protocol's name trust, which no etype policy touches: 42278/42287-class rename games, S4U2Self claims, and UPN confusion in cross-forest trusts. Where the defense genuinely holds: offline cracking, which perfect AES-plus-gMSA makes arithmetically dead, and gold-ticket forgery, which scheduled krbtgt rotation caps at the rotation interval. Where it honestly loses: anything that skips tickets altogether -- NTLM fallback, cached credentials, coercion into delegation -- because the hardened forest's strength is an argument about one authentication protocol, and the estate runs four.
+
+## End-to-end trace: one TGS request from LDAP read to DA context
+
+Follow one artifact: a single TGS-REQ for `MSSQLSvc/sql01.corp.local:1433`, sent by a compromised workstation at 14:02. Hop 1: hours earlier, one LDAP read pulled SPNs and `msDS-SupportedEncryptionTypes`; the account behind this SPN shows etype 0x17 capability and a service that has logged in on the same host every Tuesday since 2022. Hop 2: 14:02, the TGS-REQ arrives at the KDC with the req-body etype list pinned to 23; the KDC returns a 4769 whose ticket is encrypted with the service account's RC4 key. Hop 3: offline, the ticket becomes a hashcat mode 13100 job; the password is human and falls in nine minutes. Transition: network event to cracked long-term key. Hop 4: the attacker authenticates as the service account -- but only where it already goes: an scheduled-task context on sql01, a logon type indistinguishable from the service's own Tuesday. Hop 5: from that host, the account's local privileges reach a cached domain-admin credential in LSASS on the same box; the DA context arrives through the host, not through a fresh DA logon. Hop 6: the KDC logs three 4769s, one 4624 type 5, and nothing else; the only anomalous field in the whole chain is the RC4 etype on hop 2 -- which is why the detection table's first row is the entire game. Six hops, and every defense in the dialectic maps to exactly one of them: AES-only kills hop 2, credential-guard-class host hardening kills hop 5, honey SPNs make hop 2 scream.
+
+## Actor tiers on the ticket economy
+
+Script kiddie: runs BloodHound, Kerberoasts all 900 SPNs at once, and generates the one shape every SOC was trained on -- a 4769 burst from a workstation with no service history. Organized intrusion set: reads `msDS-SupportedEncryptionTypes` from LDAP first, roasts exactly the three accounts worth cracking, and spends their noise budget on delegation attributes instead, because S4U traffic reads as application misbehavior. Advanced/resourced actor: skips the KDC entirely where possible -- stolen lsass keys, DCSync against a replica whose replication traffic is invisible among legitimate partners, or gold tickets minted once and held against a forest whose krbtgt has not rotated since certification. What each tier predicts for defenders: a 4769 flood that any rule catches, then a handful of RC4 requests from an account with plausible history, then a DCSync whose 4662 event looks like every other replication partner's. The middle tier is the one your rules must be shaped for: low volume, plausible context, one etype field out of place.
+
+## Detection engineering: the downgrade TGS
+
+```yaml
+title: RC4 Ticket Request from AES-Capable Principal
+id: 1d5a8c37-9e2b-4f60-8a7d-3c5e9b1f6d28
+status: stable
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4769
+        TicketEncryptionType: '0x17'
+    filter_legacy_only:
+        SupportedEncryptionTypes|contains: ['0x17_only_legacy']
+    condition: selection and not filter_legacy_only
+```
+
+Rendered against 4769 fields enriched with the requesting account's `msDS-SupportedEncryptionTypes` from LDAP. False-positive budget: genuine legacy devices -- old appliances, service accounts bound to products that never learned AES -- produce steady 0x17 traffic; I budget one allowlist entry per ten such assets and require the exception to carry an expiry, because an unexpiry'd legacy exception is the roasting class's door held open. The rule's value concentrates after an RC4-disable policy ships: whatever still requests RC4 is either a missed exception or an attacker forcing downgrade, and both are findings.
+
+## What I would hunt next
+
+Three surfaces the ticket economy implies and that my own assessments keep underexploring. First, cross-forest trust hygiene: SID filtering, selective authentication, and forest-level UPN suffix collisions are the name-trust problem at trust scale, and I would audit every trust attribute the way I audit delegation ACLs. Second, the credential referral path: KDC proxy protocol (KPSSVC) endpoints and read-only DC behavior under WAN outages change which DC answers and what it logs -- a detection model built on RWDC behavior breaks silently there. Third, the LSASS economy itself: every Kerberos defense ultimately defends keys that live in one process, so the adjacent hunt is which hosts hold which keys -- build the key-holding host inventory and you have the true blast-radius map that no ticket telemetry provides.
+
 ---
 
 **Hasan Adibara** -- Pentest Team Lead (MTN Irancell), Red Team Operations, Web & Network Penetration Testing. PTES / OWASP / MITRE ATT&CK.

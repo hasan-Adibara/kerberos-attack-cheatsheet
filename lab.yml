@@ -1,0 +1,34 @@
+# Lab for kerberos-attack-cheatsheet. Kerberos needs a domain controller, and
+# docker cannot honestly represent the KDC -- so the lab is a two-VM recipe
+# with the analyzer wired to the DC's forwarded events. Budget: under 30
+# minutes with a pre-built Windows Server evaluation image.
+#
+# VM recipe (lab-only, isolated host-only network):
+#   1. VM1: Windows Server 2019/2022 eval, dcpromo to forest corp.lab,
+#      enable "Forward all security events" to your collector, or run the
+#      analyzer on the DC itself after `wevtutil epl Security dc.evtx`.
+#   2. Create the terrain:
+#      - 3 service accounts with SPNs, RC4 allowed
+#        (setspn -S MSSQLSvc/sql01.corp.local:1433 corp\svcsql)
+#      - 1 honey account: SPN on a host nobody uses, never logs on
+#      - 1 account with "Do not require Kerberos preauthentication" checked
+#   3. VM2 (or the same DC): trigger each family once --
+#      - GetUserSPNs.py corp.lab/jdoe -request       (roast)
+#      - GetNPUsers.py corp.lab/ -usersfile names.txt -no-pass (AS-REP)
+#   4. Export the Security log:
+#      wevtutil epl Security C:\lab\dc.evtx /q:"*[System[(EventID=4768 or EventID=4769)]]"
+#   5. Score it:
+#      python ../v5-poc/kerberos-attack-cheatsheet-poc.py dc-events.txt
+#      (or convert evtx lines to the fixture's whitespace shape first)
+#
+# Expected: RC4-DOWNGRADE, HONEY-SPN, ASREP-ROASTABLE and BURST signatures all
+# fire; then flip the accounts to AES-only, re-run, and watch the downgrade
+# signature go quiet -- the detection and the hardening prove each other.
+
+services:
+  # Placeholder only: the real lab is the VM recipe above.
+  analyzer:
+    image: python:3.12-alpine
+    volumes:
+      - ../v5-poc/kerberos-attack-cheatsheet-poc.py:/poc.py:ro
+    command: python /poc.py
